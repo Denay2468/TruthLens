@@ -295,3 +295,80 @@ def test_bad_concurrency_setting_falls_back(monkeypatch):
     assert js._concurrency() == 3
     monkeypatch.setenv("JUDGE_CONCURRENCY", "0")
     assert js._concurrency() == 1
+
+
+# ----------------------------------------------------- Groq call robustness
+
+class _FakeCompletions:
+    def __init__(self, outcomes):
+        self.outcomes, self.calls = list(outcomes), []
+
+    async def create(self, **kwargs):
+        self.calls.append(kwargs)
+        out = self.outcomes.pop(0)
+        if isinstance(out, Exception):
+            raise out
+
+        class Msg: content = out
+        class Choice: message = Msg()
+        class Resp: choices = [Choice()]
+        return Resp()
+
+
+def _install_fake_groq(monkeypatch, outcomes, model="openai/gpt-oss-20b"):
+    fake = _FakeCompletions(outcomes)
+
+    class Chat: completions = fake
+    class Client: chat = Chat()
+
+    monkeypatch.setattr(js, "_async_client", Client())
+    monkeypatch.setattr(js.groq_service, "MODEL_NAME", model)
+    return fake
+
+
+def test_json_validate_failed_is_retried_without_json_mode(monkeypatch):
+    err = Exception("Error code: 400 - {'error': {'code': 'json_validate_failed', 'failed_generation': ''}}")
+    fake = _install_fake_groq(monkeypatch, [err, '{"claims": ["A"]}'])
+    out = run(js._groq_complete("sys", "user", 3000))
+    assert out == '{"claims": ["A"]}'
+    assert len(fake.calls) == 2
+    assert "response_format" in fake.calls[0] and "response_format" not in fake.calls[1]
+    assert fake.calls[1]["max_tokens"] == 6000
+    assert fake.calls[0]["extra_body"] == {"reasoning_effort": "low"}
+
+
+def test_reasoning_effort_only_for_gpt_oss(monkeypatch):
+    fake = _install_fake_groq(monkeypatch, ["{}"], model="llama-3.3-70b-versatile")
+    run(js._groq_complete("sys", "user", 1000))
+    assert "extra_body" not in fake.calls[0]
+
+
+def test_user_sees_friendly_message_not_raw_groq_error(monkeypatch):
+    raw = Exception("Error code: 500 - secret internal details")
+    _install_fake_groq(monkeypatch, [raw])
+    with pytest.raises(js.JudgeError) as e:
+        run(js._groq_complete("sys", "user", 3000))
+    assert str(e.value) == js.FAILED_MESSAGE and "secret" not in str(e.value)
+
+
+def test_rate_limit_gets_a_busy_message(monkeypatch):
+    _install_fake_groq(monkeypatch, [Exception("Error code: 429 - rate_limit_exceeded")])
+    with pytest.raises(js.JudgeError) as e:
+        run(js._groq_complete("sys", "user", 3000))
+    assert str(e.value) == js.BUSY_MESSAGE
+
+
+def test_retry_that_also_fails_gives_friendly_error(monkeypatch):
+    err = Exception("json_validate_failed")
+    _install_fake_groq(monkeypatch, [err, Exception("json_validate_failed again")])
+    with pytest.raises(js.JudgeError) as e:
+        run(js._groq_complete("sys", "user", 3000))
+    assert str(e.value) == js.FAILED_MESSAGE
+
+
+def test_parse_json_tolerates_fences_and_extra_text():
+    assert js._parse_json('```json\n{"claims": ["A"]}\n```') == {"claims": ["A"]}
+    assert js._parse_json('Here you go: {"claims": []} done') == {"claims": []}
+    for bad in ("", "no json here", "[1, 2]"):
+        with pytest.raises(js.JudgeError):
+            js._parse_json(bad)
