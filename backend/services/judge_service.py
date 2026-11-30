@@ -28,6 +28,7 @@ The web text is untrusted: the prompt tells the model to read it only as data.
 
 import asyncio
 import json
+import logging
 import os
 from typing import Awaitable, Callable, List, Optional, Tuple
 
@@ -44,6 +45,12 @@ NO_VERDICT_REASONING = "No source quote could be verified for a firm verdict, so
 UNSETTLED_REASONING = "The verified quotes do not clearly settle this claim, so no firm verdict is given."
 NOT_SETTLED_REASONING = "The sources found do not settle this claim."
 NO_SOURCES_REASONING = "No sources were found for this claim, so it cannot be verified."
+
+log = logging.getLogger(__name__)
+
+BUSY_MESSAGE = "The AI service is busy right now (rate limit). Wait a minute and try again."
+FAILED_MESSAGE = "The AI service could not process this content. Try again, or use a shorter text or clip."
+MAX_RETRY_TOKENS = 8000
 
 # complete(system_prompt, user_message, max_tokens) -> the model's raw text reply
 Complete = Callable[[str, str, int], Awaitable[str]]
@@ -70,27 +77,53 @@ async def _groq_complete(system: str, user: str, max_tokens: int) -> str:
                 "see .env.example for the expected variable name."
             )
         _async_client = AsyncGroq(api_key=api_key)
-    try:
-        completion = await _async_client.chat.completions.create(
-            model=groq_service.MODEL_NAME,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
+    model = groq_service.MODEL_NAME
+
+    async def call(json_mode: bool, tokens: int) -> str:
+        kwargs = dict(
+            model=model,
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
             temperature=0,
-            max_tokens=max_tokens,
-            response_format={"type": "json_object"},
+            max_tokens=tokens,
         )
-    except Exception as e:
-        raise JudgeError(f"Groq API request failed: {e}") from e
-    return completion.choices[0].message.content or ""
+        if json_mode:
+            kwargs["response_format"] = {"type": "json_object"}
+        if "gpt-oss" in model:
+            # Reasoning models spend tokens on thinking; keep it short so an answer is left.
+            kwargs["extra_body"] = {"reasoning_effort": "low"}
+        completion = await _async_client.chat.completions.create(**kwargs)
+        return completion.choices[0].message.content or ""
+
+    try:
+        return await call(True, max_tokens)
+    except Exception as first:
+        if "json_validate_failed" in str(first):
+            # Groq rejected an empty or broken JSON answer: try once more, with more room
+            # and without strict JSON mode (_parse_json can still find the JSON).
+            log.warning("Groq json_validate_failed; retrying without JSON mode")
+            try:
+                return await call(False, min(max_tokens * 2, MAX_RETRY_TOKENS))
+            except Exception as second:
+                first = second
+        log.warning("Groq request failed: %s", first)
+        text = str(first).lower()
+        busy = "429" in text or "rate limit" in text or "rate_limit" in text
+        raise JudgeError(BUSY_MESSAGE if busy else FAILED_MESSAGE) from first
 
 
 def _parse_json(raw: str) -> dict:
+    """Parse the model's JSON. Tolerates code fences or text around the JSON object."""
+    text = raw if isinstance(raw, str) else ""
     try:
-        data = json.loads(raw)
-    except (json.JSONDecodeError, TypeError) as e:
-        raise JudgeError(f"The model did not return valid JSON: {e}") from e
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        try:
+            data = json.loads(text[start : end + 1]) if 0 <= start < end else None
+        except json.JSONDecodeError:
+            data = None
+        if data is None:
+            raise JudgeError("The model did not return valid JSON.") from None
     if not isinstance(data, dict):
         raise JudgeError("The model returned JSON in an unexpected shape.")
     return data
@@ -121,7 +154,7 @@ async def extract_claims(
     """Return (source_summary, claim_texts). No verdicts."""
     complete = complete or _groq_complete
     raw = await complete(
-        EXTRACT_SYSTEM_PROMPT, f"Content to analyze:\n\n{content[:MAX_CONTENT_CHARS]}", 1024
+        EXTRACT_SYSTEM_PROMPT, f"Content to analyze:\n\n{content[:MAX_CONTENT_CHARS]}", 3000
     )
     data = _parse_json(raw)
 
@@ -322,7 +355,7 @@ async def judge_claim(
 
     complete = complete or _groq_complete
     user = f"Claim: {claim.text}\n\nSources:\n\n{_render_sources(sources)}"
-    data = _parse_json(await complete(JUDGE_SYSTEM_PROMPT, user, 1500))
+    data = _parse_json(await complete(JUDGE_SYSTEM_PROMPT, user, 3000))
 
     evidence = validate_evidence(data.get("evidence"), sources)
     proposed = data.get("verdict") if isinstance(data.get("verdict"), str) else "unverifiable"
